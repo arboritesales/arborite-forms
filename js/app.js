@@ -6884,9 +6884,10 @@ function showTBTList() {
 function fetchTBTList() {
   var listEl = document.getElementById('tbtList');
   listEl.innerHTML = '<div style="color:rgba(255,255,255,.5);padding:30px;text-align:center;font-size:13px;">Loading...</div>';
-  // Just the fields the list shows — the full form_data carries up to 20
-  // signature images per talk, which made this list slow to open.
-  supaFetch('GET', TABLE + '?select=id,quote_ref,updated_at,topic:form_data->>tbt_topic,signed:form_data->tbt_signed_count&quote_ref=like.TBT-*&order=updated_at.desc&limit=100')
+  // Just the fields the list shows, from their own columns (kept by a trigger,
+  // see supabase_tbt_count_column_2026-12-09.sql). Reading them out of
+  // form_data makes the database open every talk's signature images.
+  supaFetch('GET', TABLE + '?select=id,quote_ref,updated_at,topic:tbt_topic,signed:tbt_signed&quote_ref=like.TBT-*&order=updated_at.desc&limit=100')
     .then(function(r) { return r.json(); })
     .then(function(rows) {
       if (!Array.isArray(rows) || rows.length === 0) {
@@ -7106,13 +7107,13 @@ function _tbtBlankJpegLength(w, h) {
 
 // ── TOOLBOX TALKS BADGE — on the Welcome screen's Toolbox talks row, the
 // number of TBT forms with fewer than TBT_MIN_SIGNATURES signatures, like the
-// Checks badge. Reads only the server-maintained count, not the signatures. ──
+// Checks badge. Reads only the server-maintained tbt_signed column. ──
 var TBT_MIN_SIGNATURES = 10;
 
 function refreshTBTBadge() {
   var badge = document.getElementById('tbtTileBadge');
   if (!badge) return;
-  supaFetch('GET', TABLE + '?select=quote_ref,signed:form_data->tbt_signed_count&quote_ref=like.TBT-*')
+  supaFetch('GET', TABLE + '?select=signed:tbt_signed&quote_ref=like.TBT-*&tbt_signed=lt.' + TBT_MIN_SIGNATURES)
     .then(function(r) { return r.json(); })
     .then(function(rows) {
       // Rows with no count yet (saved by an older app version before the
