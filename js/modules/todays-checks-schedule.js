@@ -88,6 +88,7 @@ function _completeScheduledFor(category, machine) {
 var DAILY_CHECKS = [
   { category: 'digger',  machine: 'KX027-4' },
   { category: 'digger',  machine: 'Volvo ECR145E' },
+  { category: 'digger',  machine: 'Kubota KX085', from: '2026-12-09' },
   { category: 'climber', machine: 'MDB LV 800 Green Climber' },
   { category: 'stump',   machine: 'FSI D74' },
   { category: 'mewp',    machine: 'Hinowa MEWP' },

@@ -4074,7 +4074,7 @@ var CHECK_CATEGORIES = {
   digger: {
     label: 'Diggers', icon: '🚜', table: 'digger_checks',
     machineLabel: 'Serial / Reference / Model / Reg No',
-    machines: ['KX027-4', 'Volvo ECR145E'],
+    machines: ['KX027-4', 'Volvo ECR145E', 'Kubota KX085'],
     hasMileage: true, mileageLabel: 'Hours of the Machine',
     fields: [
       {key:'used_since_last', label:'Has the machine been used since its last inspection?', options:['Yes','No']},
@@ -5495,6 +5495,7 @@ function _completeScheduledFor(category, machine) {
 var DAILY_CHECKS = [
   { category: 'digger',  machine: 'KX027-4' },
   { category: 'digger',  machine: 'Volvo ECR145E' },
+  { category: 'digger',  machine: 'Kubota KX085', from: '2026-12-09' },
   { category: 'climber', machine: 'MDB LV 800 Green Climber' },
   { category: 'stump',   machine: 'FSI D74' },
   { category: 'mewp',    machine: 'Hinowa MEWP' },
