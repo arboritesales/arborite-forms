@@ -1,9 +1,9 @@
-const CACHE_NAME = 'arborite-field-forms-v1.0.15';
+const CACHE_NAME = 'arborite-field-forms-v1.0.16';
 const APP_SHELL = [
   './',
   './index.html',
-  './css/app.css?v=1.0.15',
-  './js/app.js?v=1.0.15',
+  './css/app.css?v=1.0.16',
+  './js/app.js?v=1.0.16',
   './manifest.json',
   './arborite-logo-192.png',
   './arborite-logo-512.png',

@@ -220,7 +220,8 @@ function loadJobByRef(ref) {
       if (_isOfflinePending(ref)) {
         var local = _loadJobLocalCache(ref);
         var localBase = _storedJobBase(ref);
-        if (local && localBase !== undefined && _sameTime(localBase, serverAt)) unsynced = local;
+        // (or the saved version is this screen's own save whose answer was lost)
+        if (local && ((localBase !== undefined && _sameTime(localBase, serverAt)) || _isOwnSave(ref, serverAt))) unsynced = local;
         else if (local) { _keepConflictCopy(rows[0].quote_ref, local); stale = true; }
         _clearOfflinePending(ref);
         if (unsynced) _markOfflinePending(ref);
@@ -440,10 +441,34 @@ function _sameTime(a, b) {
   return new Date(a).getTime() === new Date(b).getTime();
 }
 
+// The updated_at of every save this device has sent for a job, kept on the
+// device. When the database is slow a save can land without the answer ever
+// getting back (9 Dec 2026), so the screen still thinks it's on the older
+// version and the next save is refused as "saved on another device" — by its
+// own earlier save. A saved version carrying one of these times came from
+// this screen, and the screen holds everything in it plus newer edits.
+// Kept per browser tab (sessionStorage), so two tabs open on the same job
+// still count as two devices.
+var _OWN_SAVES_MAX = 30;
+function _rememberOwnSave(ref, at) {
+  if (!ref || !at) return;
+  try {
+    var key = 'arb_jobown_' + ref, list = JSON.parse(sessionStorage.getItem(key) || '[]');
+    list.push(at);
+    sessionStorage.setItem(key, JSON.stringify(list.slice(-_OWN_SAVES_MAX)));
+  } catch(e) {}
+}
+function _isOwnSave(ref, at) {
+  if (!ref || !at) return false;
+  try {
+    return JSON.parse(sessionStorage.getItem('arb_jobown_' + ref) || '[]').some(function(t) { return _sameTime(t, at); });
+  } catch(e) { return false; }
+}
+
 // Resolves {ok:true, at} when saved, {conflict:true, ...} when the job was
 // changed elsewhere (nothing is written), and rejects on a network or server
 // error so the caller can fall back to saving offline.
-function _jobFormsSaveChecked(payload, base) {
+function _jobFormsSaveChecked(payload, base, isRetry) {
   if (JOB_LINK_TOKEN) {
     return _jobFormsUpsert(payload).then(function(r) {
       if (!r.ok) return r.text().then(function(t){ throw new Error(r.status + ': ' + t); });
@@ -451,6 +476,7 @@ function _jobFormsSaveChecked(payload, base) {
     });
   }
   var ref = payload.quote_ref;
+  _rememberOwnSave(ref, payload.updated_at);
   var req;
   if (base === undefined) {
     // New job: plain insert, which the server refuses if the reference exists.
@@ -461,17 +487,19 @@ function _jobFormsSaveChecked(payload, base) {
                     {form_data: payload.form_data, updated_at: payload.updated_at}, 'return=representation');
   }
   return req.then(function(r) {
-    if (r.status === 409) return _checkOwnSave(payload, base);
+    if (r.status === 409) return _checkOwnSave(payload, base, isRetry);
     if (!r.ok) return r.text().then(function(t){ throw new Error(r.status + ': ' + t); });
     return r.json().then(function(rows) {
       if (rows && rows.length) return {ok: true, at: rows[0].updated_at};
-      return _checkOwnSave(payload, base);
+      return _checkOwnSave(payload, base, isRetry);
     });
   });
 }
 // Nothing matched. If the saved job carries this save's own time, it is this
 // save that landed (e.g. a retry after a slow first attempt) — not a clash.
-function _checkOwnSave(payload, base) {
+// If it carries the time of an earlier save from this device whose answer was
+// lost, save again on top of that version (once).
+function _checkOwnSave(payload, base, isRetry) {
   return supaFetch('GET', TABLE + '?select=updated_at&quote_ref=eq.' + encodeURIComponent(payload.quote_ref) + '&limit=1')
     .then(function(r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -480,6 +508,9 @@ function _checkOwnSave(payload, base) {
     .then(function(rows) {
       var row = rows && rows[0];
       if (row && _sameTime(row.updated_at, payload.updated_at)) return {ok: true, at: row.updated_at};
+      if (row && !isRetry && _isOwnSave(payload.quote_ref, row.updated_at)) {
+        return _jobFormsSaveChecked(payload, row.updated_at, true);
+      }
       return {conflict: true, isNew: base === undefined, deleted: !row, serverAt: row ? row.updated_at : null};
     });
 }
