@@ -48,31 +48,35 @@ function refreshDefectsBadge() {
 }
 
 // ── DEFECTS DASHBOARD (Manager Access) ──
-// Scans recent completed checks across every category and surfaces any with
-// flagged (non-top-score) items, so a manager can triage without opening each
-// record individually. Reuses the same scoring logic as the Survey Report.
+// Every check with an unresolved defect, however old, across every category
+// (the same ones the badge counts), so a manager can triage without opening
+// each record. Resolved ones stay listed for DEFECTS_RESOLVED_DAYS after the
+// check, unless removed from the list. It used to look only at each
+// category's latest 30 checks, so with daily checks an open defect dropped
+// off within a couple of weeks.
+var DEFECTS_RESOLVED_DAYS = 60;
 function fetchDefects() {
   var listEl = document.getElementById('defectsList');
   if (!listEl) return;
   listEl.innerHTML = '<div style="color:rgba(255,255,255,.5);padding:30px;text-align:center;font-size:13px;">Scanning recent checks...</div>';
 
-  var jobs = [
-    fetch(SUPA_URL + '/rest/v1/vehicle_checks?order=created_at.desc&limit=50', {
+  var since = new Date(Date.now() - DEFECTS_RESOLVED_DAYS * 86400000).toISOString();
+  var filter = '?has_defect=eq.true&or=(defect_status.is.null,defect_status.not.in.(fixed,cleared),'
+    + 'and(defect_status.eq.fixed,created_at.gte.' + since + '))&order=created_at.desc';
+  var failed = 0;
+  function load(table, kind, cat) {
+    return fetch(SUPA_URL + '/rest/v1/' + table + filter, {
       headers: { apikey: SUPA_KEY, Authorization: 'Bearer ' + _authToken() }
-    }).then(function(r){ return r.json(); }).then(function(rows){
-      return (Array.isArray(rows) ? rows : []).map(function(d){ return _defectEntry('vehicle', null, d); });
-    }).catch(function(){ return []; })
-  ];
-  Object.keys(CHECK_CATEGORIES).forEach(function(cat) {
-    var cfg = CHECK_CATEGORIES[cat];
-    jobs.push(
-      fetch(SUPA_URL + '/rest/v1/' + cfg.table + '?order=created_at.desc&limit=30', {
-        headers: { apikey: SUPA_KEY, Authorization: 'Bearer ' + _authToken() }
-      }).then(function(r){ return r.json(); }).then(function(rows){
-        return (Array.isArray(rows) ? rows : []).map(function(d){ return _defectEntry('cat', cat, d); });
-      }).catch(function(){ return []; })
-    );
-  });
+    }).then(function(r){
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function(rows){
+      return rows.map(function(d){ return _defectEntry(kind, cat, d); });
+    }).catch(function(){ failed++; return []; });
+  }
+  var jobs = [load('vehicle_checks', 'vehicle', null)].concat(Object.keys(CHECK_CATEGORIES).map(function(cat) {
+    return load(CHECK_CATEGORIES[cat].table, 'cat', cat);
+  }));
 
   Promise.all(jobs).then(function(results) {
     var all = [].concat.apply([], results);
@@ -80,6 +84,12 @@ function fetchDefects() {
     var defects = all.filter(function(e){ return e.hasDefect && e.defectStatus !== 'cleared'; });
     defects.sort(function(a,b){ return (b.createdAt || '').localeCompare(a.createdAt || ''); });
     renderDefectsList(defects);
+    // Never let a failed lookup read as "no defects"
+    if (failed) {
+      var warn = '<div style="color:#fac775;padding:12px;text-align:center;font-size:13px;">&#9888; Some checks could not be loaded, so defects may be missing here. Check connection and open Defects again.</div>';
+      if (defects.length) listEl.insertAdjacentHTML('afterbegin', warn);
+      else listEl.innerHTML = warn;
+    }
   });
 }
 

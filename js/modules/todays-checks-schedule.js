@@ -209,11 +209,39 @@ function _scheduleCats() {
   return Object.keys(cats);
 }
 
-// Resolves to { rows, niu, done } for startIso..endIso (inclusive):
+// Bank holidays and company shutdown days, as { 'YYYY-MM-DD': label }. No
+// daily checks are due on them, and no weekly ones in a week that's closed
+// Monday to Friday. The server works them out (checks_closed_days, in
+// sql/supabase_weekly_missing_checks_email_2026-11-09.sql), and the Friday
+// email uses the same list. Widened to whole weeks, so a week can be told
+// apart as fully closed before it's over. If it can't be loaded, nothing
+// counts as closed.
+function _fetchClosedDays(startIso, endIso) {
+  return supaFetch('POST', 'rpc/checks_closed_days', {
+    p_from: _mondayIsoOf(startIso), p_to: _addDaysIso(_mondayIsoOf(endIso), 6)
+  })
+  .then(function(r) { return r.ok ? r.json() : []; })
+  .then(function(rows) {
+    var closed = {};
+    (Array.isArray(rows) ? rows : []).forEach(function(r) { closed[r.day] = r.label || 'Closed'; });
+    return closed;
+  })
+  .catch(function() { return {}; });
+}
+
+function _weekFullyClosed(mondayIso, hist) {
+  if (!hist.closed) return false;
+  for (var i = 0; i < 5; i++) if (!hist.closed[_addDaysIso(mondayIso, i)]) return false;
+  return true;
+}
+
+// Resolves to { rows, niu, done, closed } for startIso..endIso (inclusive):
 //   rows — every finished check saved: { cat, machine, iso }
 //   niu  — every todays_checks row marked not in use
 //   done — { 'YYYY-MM-DD|category|machine': true } for both, used by the
 //          daily checks (a machine not used that day didn't need its check)
+//   closed — { 'YYYY-MM-DD': 'Bank holiday' | shutdown name } for every day
+//          the company is closed, covering whole weeks (see _fetchClosedDays)
 function _fetchCheckHistory(startIso, endIso) {
   var from = new Date(startIso + 'T00:00:00').toISOString();
   var e = new Date(endIso + 'T00:00:00');
@@ -236,14 +264,14 @@ function _fetchCheckHistory(startIso, endIso) {
     .then(function(r){ return r.json(); })
     .then(function(rows) { return Array.isArray(rows) ? rows : []; })
     .catch(function() { return []; });
-  return Promise.all([finished, niu]).then(function(res) {
+  return Promise.all([finished, niu, _fetchClosedDays(startIso, endIso)]).then(function(res) {
     var rows = [].concat.apply([], res[0]), niuRows = res[1], done = {}, niuMap = {};
     rows.forEach(function(r) { done[r.iso + '|' + r.cat + '|' + r.machine] = true; });
     niuRows.forEach(function(r) {
       var k = r.scheduled_date + '|' + r.category + '|' + r.machine;
       done[k] = true; niuMap[k] = true;
     });
-    return { rows: rows, niu: niuRows, done: done, niuMap: niuMap };
+    return { rows: rows, niu: niuRows, done: done, niuMap: niuMap, closed: res[2] };
   });
 }
 
@@ -252,7 +280,7 @@ function _fetchCheckHistory(startIso, endIso) {
 // 'category|machine' for that day's manager bookings; hist is from
 // _fetchCheckHistory.
 function _dailyFor(iso, bookedMap, hist) {
-  if (iso < DAILY_CHECKS_FROM || _isWeekendIso(iso)) return [];
+  if (iso < DAILY_CHECKS_FROM || _isWeekendIso(iso) || (hist.closed && hist.closed[iso])) return [];
   return DAILY_CHECKS.filter(function(d) { return !(d.from && iso < d.from) && !bookedMap[d.category + '|' + d.machine]; })
     .map(function(d) {
       var k = iso + '|' + d.category + '|' + d.machine;
@@ -265,7 +293,7 @@ function _dailyFor(iso, bookedMap, hist) {
 // completed / not_in_use / missed worked out from hist (_fetchCheckHistory,
 // which must cover that whole week).
 function _weeklyFor(mondayIso, hist, today) {
-  if (mondayIso < WEEKLY_CHECKS_FROM) return [];
+  if (mondayIso < WEEKLY_CHECKS_FROM || _weekFullyClosed(mondayIso, hist)) return [];
   var wk = _weekOfMonth(mondayIso);
   var sunday = _addDaysIso(mondayIso, 6), friday = _addDaysIso(mondayIso, 4);
   return WEEKLY_CHECKS.filter(function(w) { return w.weeks.indexOf(wk) !== -1; }).map(function(w) {
@@ -356,7 +384,7 @@ function refreshChecksBadge() {
 var _scheduleWeekStart = null; // Date — Monday of the first visible week
 var _scheduleData = {};        // 'YYYY-MM-DD' -> array of todays_checks rows (bookings)
 var _scheduleModalDate = null;
-var _scheduleHist = { rows: [], niu: [], done: {}, niuMap: {} }; // see _fetchCheckHistory
+var _scheduleHist = { rows: [], niu: [], done: {}, niuMap: {}, closed: {} }; // see _fetchCheckHistory
 
 // That day's daily checks
 function _scheduleDailyFor(iso) {
@@ -502,6 +530,7 @@ function renderScheduleGrid() {
     var weekly = _scheduleWeeklyFor(iso);
     var total = items.length + weekly.length;
     var isToday = iso === today;
+    var closedLabel = _isWeekendIso(iso) ? '' : (_scheduleHist.closed || {})[iso];
     var weekdayShort = d.toLocaleDateString('en-GB',{weekday:'short'});
     var pills = (weekly.length ? [_weeklySummaryPill(weekly)] : []).concat(items.slice(0, weekly.length ? 5 : 6).map(function(it) {
       var key = _scheduleStatus(it, iso, today);
@@ -509,6 +538,7 @@ function renderScheduleGrid() {
     }));
     html += '<div class="sched-day-cell" style="background:' + (isToday ? '#eef7e2' : '#fafaf8') + ';border-radius:6px;min-height:120px;padding:8px;display:flex;flex-direction:column;gap:6px;' + (isToday ? 'box-shadow:0 0 0 2px var(--green) inset;' : '') + '">'
       + '<div class="sched-day-date" style="font-family:\'Barlow Condensed\',sans-serif;font-weight:800;font-size:14px;color:var(--mid);"><span class="sched-day-weekday" style="display:none;">' + weekdayShort + ' </span>' + d.getDate() + '</div>'
+      + (closedLabel ? '<div style="font-size:10px;font-weight:700;color:#8a8a7a;line-height:1.2;">' + _esc(closedLabel) + '</div>' : '')
       + '<div class="sched-day-pills" style="display:flex;flex-direction:column;gap:4px;flex:1;">' + pills.join('') + '</div>'
       + '<button class="sched-day-action" onclick="openScheduleDayModal(\'' + iso + '\')" style="margin-top:auto;background:none;border:1.5px dashed var(--border);color:var(--mid);font-size:10.5px;font-weight:700;border-radius:4px;padding:5px;cursor:pointer;text-transform:uppercase;letter-spacing:.5px;">' + (total === 0 ? (managerUnlocked ? '+ Add' : 'Nothing') : 'View (' + total + ') ›') + '</button>'
       + '</div>';
