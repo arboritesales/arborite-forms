@@ -21,7 +21,7 @@ function _prefetchStorageDocs() {
       var path = doc.data.substring(8);
       if (_docBlobCache[path]) return; // already cached
       var url = _docAuthUrl(path);
-      fetch(url, {credentials:'omit', headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()}})
+      fetch(url, {credentials:'omit', headers:_withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()})})
         .then(function(r) { if (!r.ok) throw new Error(r.status); return r.blob(); })
         .then(function(blob) { _docBlobCache[path] = URL.createObjectURL(blob); })
         .catch(function() {}); // silently fail — will fall back to direct URL on tap
@@ -339,13 +339,14 @@ function renderDocList(categoryId) {
     else if (doc.status === 'saved' || doc.dbId) statusBadge = '<span style="color:#27ae60;font-size:10px;"> ✓ Saved</span>';
     else statusBadge = '<span style="color:#c0392b;font-size:10px;font-weight:700;"> ⚠ Not saved</span>';
     var canView = doc.dbId || hasLocalData || (doc.data && doc.data.indexOf('storage:') === 0);
+    var canRemove = !(JOB_LINK_TOKEN && doc.dbId); // a link can add documents, only the team removes them
     var canRetry = !doc.dbId && doc.status !== 'uploading' && hasLocalData;
     return '<div style="background:#f5f5f2;border:1px solid #ddd;border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;">'
       + '<div style="font-size:11px;font-weight:700;color:#333;word-break:break-all;line-height:1.4;">' + icon + ' ' + _escDocHtml(doc.name) + statusBadge + '</div>'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
       + (canView ? '<button onclick="viewDoc(\'' + categoryId + '\',' + idx + ')" style="background:#2a4a1a;color:white;' + btnStyle + '">👁 View</button>' : '')
       + (canRetry ? '<button onclick="retryDocUpload(\'' + categoryId + '\',' + idx + ')" style="background:#e67e22;color:white;' + btnStyle + '">↺ Retry Save</button>' : '')
-      + '<button onclick="removeDoc(\'' + categoryId + '\',' + idx + ')" style="background:#c0392b;color:white;' + btnStyle + '">✕ Remove</button>'
+      + (canRemove ? '<button onclick="removeDoc(\'' + categoryId + '\',' + idx + ')" style="background:#c0392b;color:white;' + btnStyle + '">✕ Remove</button>' : '')
       + '</div></div>';
   }).join('');
 }
@@ -491,7 +492,7 @@ function viewDoc(categoryId, idx) {
   } else {
     // Not yet pre-fetched — show spinner and fetch now
     content.innerHTML = loadingHtml;
-    fetch(_docAuthUrl(storagePath), {credentials:'omit', headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()}})
+    fetch(_docAuthUrl(storagePath), {credentials:'omit', headers:_withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()})})
       .then(function(r) { if (!r.ok) throw new Error(r.status); return r.blob(); })
       .then(function(blob) {
         var blobUrl = URL.createObjectURL(blob);

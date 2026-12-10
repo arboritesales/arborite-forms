@@ -177,7 +177,7 @@ function restoreSig(id, dataUrl) {
     // if the user saves without redrawing
     if (!pads[id]) pads[id] = {canvas:null, ctx:null, sized:false, dataUrl:dataUrl};
     else pads[id].dataUrl = dataUrl;
-    fetch(url, {credentials:'omit', mode:'cors', headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()}})
+    fetch(url, {credentials:'omit', mode:'cors', headers:_withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()})})
       .then(function(r) { if (!r.ok) throw new Error(r.status); return r.blob(); })
       .then(function(blob) {
         var reader = new FileReader();

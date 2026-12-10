@@ -18,23 +18,37 @@ function bootstrapJobLink() {
     .then(function(r){ return r.json().then(function(d){ return {ok:r.ok, data:d}; }); })
     .then(function(res){
       if (!res.ok || !res.data || !res.data.length) { _showJobLinkError(); return; }
-      // Changes still waiting to sync are newer than the server's copy.
-      var linkRef = res.data[0].quote_ref;
-      var unsynced = _isOfflinePending(linkRef) ? _loadJobLocalCache(linkRef) : null;
+      var linkRef = res.data[0].quote_ref, serverAt = res.data[0].updated_at;
+      // Changes still waiting to sync: shown only if they were made on top of
+      // the version saved now (same rule as loadJobByRef). Otherwise they're
+      // kept as a backup and the saved job is shown, so they can't wipe it.
+      var unsynced = null, stale = false;
+      if (_isOfflinePending(linkRef)) {
+        var local = _loadJobLocalCache(linkRef), localBase = _storedJobBase(linkRef);
+        if (local && (serverAt === undefined || (localBase !== undefined && _sameTime(localBase, serverAt)) || _isOwnSave(linkRef, serverAt))) unsynced = local;
+        else if (local) { _keepConflictCopy(linkRef, local); stale = true; }
+        if (!unsynced) _clearOfflinePending(linkRef);
+      }
       _applyLoadedJobData(linkRef, unsynced || res.data[0].form_data);
+      _useJobBase(linkRef, serverAt);
       showDashboard();
       _applyJobLinkUiRestrictions();
       if (unsynced) setStatus('Showing your unsynced changes — save to send them', 'warn');
+      if (stale) {
+        setStatus('Loaded the latest saved version', 'warn');
+        alert('This device had changes that were never sent, but the job has been saved by someone else since.\n\n' +
+              'The latest saved version is shown. Your changes have been kept as a backup — add anything missing again.');
+      }
     })
-    .catch(function(){ _showJobLinkError(); });
+    .catch(function(){ _showJobLinkError(true); });
 }
 
-function _showJobLinkError() {
+function _showJobLinkError(noConnection) {
   document.body.innerHTML =
     '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;' +
     'background:#2d5218;color:white;font-family:\'Barlow Condensed\',sans-serif;text-align:center;padding:40px;">' +
-    '<div><div style="font-size:22px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px;">Link no longer active</div>' +
-    '<div style="font-size:14px;opacity:.8;font-family:\'Barlow\',sans-serif;">Contact Arborite Tree Services for a new link.</div></div></div>';
+    '<div><div style="font-size:22px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px;">' + (noConnection ? 'Could not open the job' : 'Link no longer active') + '</div>' +
+    '<div style="font-size:14px;opacity:.8;font-family:\'Barlow\',sans-serif;">' + (noConnection ? 'Check your connection, then reload this page.' : 'Contact Arborite Tree Services for a new link.') + '</div></div></div>';
 }
 
 function _applyJobLinkUiRestrictions() {

@@ -196,6 +196,16 @@ function _withXlsx(cb) {
 // the team login entirely and opens straight into that one job's forms.
 var JOB_LINK_TOKEN = null;
 
+// Adds the link's token to a documents/signatures request. The server checks
+// it and only opens that link's own job (job_link_ref, in
+// sql/supabase_job_link_saves_2026-12-10.sql). No effect for the team login.
+function _withLinkHdr(h) {
+  if (JOB_LINK_TOKEN) h['x-job-link'] = JOB_LINK_TOKEN;
+  return h;
+}
+// Link users may add files but not replace them (every path is unique anyway)
+function _upsertHdr() { return JOB_LINK_TOKEN ? 'false' : 'true'; }
+
 function init() {
   CUSTOM_STAFF = []; CUSTOM_MACHINES = []; allJobs = []; currentJobRef = ''; pads = {}; drCount = 0; docStore = {};
   STAFF    = ["Joe Grace", "Liam Cooper", "Liam Couling", "Jason Hiscock", "Jack Fisher", "Luke Richardson", "James Hilborn", "Dave Norris", "Jon Challinor", "Joel Cripps", "Brook Taylor-Ware", "Olly Key", "George Sim", "Shai Kelleher", "Graham Calvert"];

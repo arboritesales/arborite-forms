@@ -260,7 +260,7 @@ function _withAuthRetry(doFetch) {
 function _docFetch(method, path, body, prefer) {
   var bodyStr = body ? JSON.stringify(body) : null;
   return _withAuthRetry(function() {
-    var h = {'Content-Type':'application/json','apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()};
+    var h = _withLinkHdr({'Content-Type':'application/json','apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()});
     if (prefer) h['Prefer'] = prefer;
     var opts = {method:method, headers:h, credentials:'omit', mode:'cors'};
     if (bodyStr) opts.body = bodyStr;
@@ -375,7 +375,7 @@ function _uploadDocBlob(path, blob, mimeType) {
   return _withAuthRetry(function() {
     return fetch(SUPA_URL + '/storage/v1/object/' + DOC_BUCKET + '/' + path, {
       method: 'POST',
-      headers: {'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken(),'Content-Type':mimeType||'application/octet-stream','x-upsert':'true'},
+      headers: _withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken(),'Content-Type':mimeType||'application/octet-stream','x-upsert':_upsertHdr()}),
       body: blob, credentials: 'omit', mode: 'cors'
     });
   });
@@ -440,7 +440,7 @@ function _uploadSig(path, jpegDataUrl) {
   for (var i = 0; i < chars.length; i++) bytes[i] = chars.charCodeAt(i);
   return fetch(SUPA_URL + '/storage/v1/object/' + SIG_BUCKET + '/' + path, {
     method: 'POST',
-    headers: {'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken(),'Content-Type':'image/jpeg','x-upsert':'true'},
+    headers: _withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken(),'Content-Type':'image/jpeg','x-upsert':_upsertHdr()}),
     body: bytes, credentials: 'omit', mode: 'cors'
   });
 }

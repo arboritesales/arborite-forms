@@ -196,6 +196,16 @@ function _withXlsx(cb) {
 // the team login entirely and opens straight into that one job's forms.
 var JOB_LINK_TOKEN = null;
 
+// Adds the link's token to a documents/signatures request. The server checks
+// it and only opens that link's own job (job_link_ref, in
+// sql/supabase_job_link_saves_2026-12-10.sql). No effect for the team login.
+function _withLinkHdr(h) {
+  if (JOB_LINK_TOKEN) h['x-job-link'] = JOB_LINK_TOKEN;
+  return h;
+}
+// Link users may add files but not replace them (every path is unique anyway)
+function _upsertHdr() { return JOB_LINK_TOKEN ? 'false' : 'true'; }
+
 function init() {
   CUSTOM_STAFF = []; CUSTOM_MACHINES = []; allJobs = []; currentJobRef = ''; pads = {}; drCount = 0; docStore = {};
   STAFF    = ["Joe Grace", "Liam Cooper", "Liam Couling", "Jason Hiscock", "Jack Fisher", "Luke Richardson", "James Hilborn", "Dave Norris", "Jon Challinor", "Joel Cripps", "Brook Taylor-Ware", "Olly Key", "George Sim", "Shai Kelleher", "Graham Calvert"];
@@ -894,7 +904,7 @@ function _withAuthRetry(doFetch) {
 function _docFetch(method, path, body, prefer) {
   var bodyStr = body ? JSON.stringify(body) : null;
   return _withAuthRetry(function() {
-    var h = {'Content-Type':'application/json','apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()};
+    var h = _withLinkHdr({'Content-Type':'application/json','apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()});
     if (prefer) h['Prefer'] = prefer;
     var opts = {method:method, headers:h, credentials:'omit', mode:'cors'};
     if (bodyStr) opts.body = bodyStr;
@@ -1009,7 +1019,7 @@ function _uploadDocBlob(path, blob, mimeType) {
   return _withAuthRetry(function() {
     return fetch(SUPA_URL + '/storage/v1/object/' + DOC_BUCKET + '/' + path, {
       method: 'POST',
-      headers: {'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken(),'Content-Type':mimeType||'application/octet-stream','x-upsert':'true'},
+      headers: _withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken(),'Content-Type':mimeType||'application/octet-stream','x-upsert':_upsertHdr()}),
       body: blob, credentials: 'omit', mode: 'cors'
     });
   });
@@ -1074,7 +1084,7 @@ function _uploadSig(path, jpegDataUrl) {
   for (var i = 0; i < chars.length; i++) bytes[i] = chars.charCodeAt(i);
   return fetch(SUPA_URL + '/storage/v1/object/' + SIG_BUCKET + '/' + path, {
     method: 'POST',
-    headers: {'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken(),'Content-Type':'image/jpeg','x-upsert':'true'},
+    headers: _withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken(),'Content-Type':'image/jpeg','x-upsert':_upsertHdr()}),
     body: bytes, credentials: 'omit', mode: 'cors'
   });
 }
@@ -1690,18 +1700,39 @@ function uploadSigsToStorage(formData) {
 }
 
 // Job-link mode (see job-share-link.js) has no team session, so it can't hit
-// job_forms directly under RLS — it goes through the job_share_link_save RPC
-// instead, which checks the link token itself. Same payload shape either way.
-function _jobFormsUpsert(payload) {
-  if (JOB_LINK_TOKEN) {
-    return fetch(SUPA_URL + '/rest/v1/rpc/job_share_link_save', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json', apikey: SUPA_KEY, Authorization: 'Bearer ' + _authToken()},
-      body: JSON.stringify({p_token: JOB_LINK_TOKEN, p_form_data: payload.form_data}),
-      credentials: 'omit', mode: 'cors'
-    });
+// job_forms directly under RLS — it goes through RPCs that check the link
+// token themselves.
+function _jobLinkRpc(fn, args) {
+  return fetch(SUPA_URL + '/rest/v1/rpc/' + fn, {
+    method: 'POST',
+    headers: {'Content-Type':'application/json', apikey: SUPA_KEY, Authorization: 'Bearer ' + _authToken()},
+    body: JSON.stringify(Object.assign({p_token: JOB_LINK_TOKEN}, args)),
+    credentials: 'omit', mode: 'cors'
+  }).then(function(r) {
+    if (!r.ok) return r.text().then(function(t){ throw new Error(r.status + ': ' + t); });
+    return r.text().then(function(t){ return t ? JSON.parse(t) : null; });
+  });
+}
+
+// A link save, with the same rule as the team's: only over the version this
+// screen started from. The server does the check (and has the last word on a
+// retry of a save that already landed). base undefined means the server didn't
+// say which version was opened, i.e. the 2026-12-10 SQL hasn't been run yet.
+function _jobLinkSaveChecked(payload, base, isRetry) {
+  if (base === undefined) {
+    return _jobLinkRpc('job_share_link_save', {p_form_data: payload.form_data}).then(function() { return {ok: true, at: undefined}; });
   }
-  return supaFetch('POST', TABLE + '?on_conflict=quote_ref', payload);
+  _rememberOwnSave(payload.quote_ref, payload.updated_at);
+  return _jobLinkRpc('job_share_link_save', {
+    p_form_data: payload.form_data, p_base: base, p_saved_at: payload.updated_at, p_checked: true
+  }).then(function(res) {
+    if (res && res.ok) return {ok: true, at: res.at};
+    if (!res || !res.conflict) throw new Error('Save not confirmed');
+    if (!res.deleted && !isRetry && _isOwnSave(payload.quote_ref, res.server_at)) {
+      return _jobLinkSaveChecked(payload, res.server_at, true);
+    }
+    return {conflict: true, isNew: false, deleted: !!res.deleted, serverAt: res.server_at};
+  });
 }
 
 // ── SAVE ONLY OVER THE VERSION THIS SCREEN STARTED FROM ──
@@ -1767,12 +1798,7 @@ function _isOwnSave(ref, at) {
 // changed elsewhere (nothing is written), and rejects on a network or server
 // error so the caller can fall back to saving offline.
 function _jobFormsSaveChecked(payload, base, isRetry) {
-  if (JOB_LINK_TOKEN) {
-    return _jobFormsUpsert(payload).then(function(r) {
-      if (!r.ok) return r.text().then(function(t){ throw new Error(r.status + ': ' + t); });
-      return {ok: true, at: payload.updated_at};
-    });
-  }
+  if (JOB_LINK_TOKEN) return _jobLinkSaveChecked(payload, base, isRetry);
   var ref = payload.quote_ref;
   _rememberOwnSave(ref, payload.updated_at);
   var req;
@@ -1818,7 +1844,7 @@ function _checkOwnSave(payload, base, isRetry) {
 // recovered, and onto this device.
 function _keepConflictCopy(ref, formData) {
   try { localStorage.setItem('arb_conflict_' + ref, JSON.stringify({keptAt: new Date().toISOString(), form_data: formData})); } catch(e) {}
-  if (JOB_LINK_TOKEN) return;
+  if (JOB_LINK_TOKEN) { _jobLinkRpc('job_share_link_keep_copy', {p_form_data: formData}).catch(function() {}); return; }
   supaFetch('POST', 'job_forms_audit_log', {operation: 'NOT SAVED', quote_ref: ref, form_data: formData}, 'return=minimal')
     .catch(function() {});
 }
@@ -1846,7 +1872,9 @@ function _handleSaveConflict(payload, res) {
           'Press OK to open the latest version, then add your changes again.\n' +
           'Press Cancel to stay on this screen (it will not save).';
   }
-  if (confirm(msg)) loadJobByRef(ref);
+  if (!confirm(msg)) return;
+  if (JOB_LINK_TOKEN) bootstrapJobLink(); // a link can only open its own job
+  else loadJobByRef(ref);
 }
 
 // ── SAME CHECK FOR THE OTHER FORMS (toolbox talks, method statements, audits) ──
@@ -2242,7 +2270,7 @@ function restoreSig(id, dataUrl) {
     // if the user saves without redrawing
     if (!pads[id]) pads[id] = {canvas:null, ctx:null, sized:false, dataUrl:dataUrl};
     else pads[id].dataUrl = dataUrl;
-    fetch(url, {credentials:'omit', mode:'cors', headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()}})
+    fetch(url, {credentials:'omit', mode:'cors', headers:_withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()})})
       .then(function(r) { if (!r.ok) throw new Error(r.status); return r.blob(); })
       .then(function(blob) {
         var reader = new FileReader();
@@ -2617,7 +2645,7 @@ function _prefetchStorageDocs() {
       var path = doc.data.substring(8);
       if (_docBlobCache[path]) return; // already cached
       var url = _docAuthUrl(path);
-      fetch(url, {credentials:'omit', headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()}})
+      fetch(url, {credentials:'omit', headers:_withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()})})
         .then(function(r) { if (!r.ok) throw new Error(r.status); return r.blob(); })
         .then(function(blob) { _docBlobCache[path] = URL.createObjectURL(blob); })
         .catch(function() {}); // silently fail — will fall back to direct URL on tap
@@ -2935,13 +2963,14 @@ function renderDocList(categoryId) {
     else if (doc.status === 'saved' || doc.dbId) statusBadge = '<span style="color:#27ae60;font-size:10px;"> ✓ Saved</span>';
     else statusBadge = '<span style="color:#c0392b;font-size:10px;font-weight:700;"> ⚠ Not saved</span>';
     var canView = doc.dbId || hasLocalData || (doc.data && doc.data.indexOf('storage:') === 0);
+    var canRemove = !(JOB_LINK_TOKEN && doc.dbId); // a link can add documents, only the team removes them
     var canRetry = !doc.dbId && doc.status !== 'uploading' && hasLocalData;
     return '<div style="background:#f5f5f2;border:1px solid #ddd;border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;">'
       + '<div style="font-size:11px;font-weight:700;color:#333;word-break:break-all;line-height:1.4;">' + icon + ' ' + _escDocHtml(doc.name) + statusBadge + '</div>'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
       + (canView ? '<button onclick="viewDoc(\'' + categoryId + '\',' + idx + ')" style="background:#2a4a1a;color:white;' + btnStyle + '">👁 View</button>' : '')
       + (canRetry ? '<button onclick="retryDocUpload(\'' + categoryId + '\',' + idx + ')" style="background:#e67e22;color:white;' + btnStyle + '">↺ Retry Save</button>' : '')
-      + '<button onclick="removeDoc(\'' + categoryId + '\',' + idx + ')" style="background:#c0392b;color:white;' + btnStyle + '">✕ Remove</button>'
+      + (canRemove ? '<button onclick="removeDoc(\'' + categoryId + '\',' + idx + ')" style="background:#c0392b;color:white;' + btnStyle + '">✕ Remove</button>' : '')
       + '</div></div>';
   }).join('');
 }
@@ -3087,7 +3116,7 @@ function viewDoc(categoryId, idx) {
   } else {
     // Not yet pre-fetched — show spinner and fetch now
     content.innerHTML = loadingHtml;
-    fetch(_docAuthUrl(storagePath), {credentials:'omit', headers:{'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()}})
+    fetch(_docAuthUrl(storagePath), {credentials:'omit', headers:_withLinkHdr({'apikey':SUPA_KEY,'Authorization':'Bearer '+_authToken()})})
       .then(function(r) { if (!r.ok) throw new Error(r.status); return r.blob(); })
       .then(function(blob) {
         var blobUrl = URL.createObjectURL(blob);
@@ -11733,23 +11762,37 @@ function bootstrapJobLink() {
     .then(function(r){ return r.json().then(function(d){ return {ok:r.ok, data:d}; }); })
     .then(function(res){
       if (!res.ok || !res.data || !res.data.length) { _showJobLinkError(); return; }
-      // Changes still waiting to sync are newer than the server's copy.
-      var linkRef = res.data[0].quote_ref;
-      var unsynced = _isOfflinePending(linkRef) ? _loadJobLocalCache(linkRef) : null;
+      var linkRef = res.data[0].quote_ref, serverAt = res.data[0].updated_at;
+      // Changes still waiting to sync: shown only if they were made on top of
+      // the version saved now (same rule as loadJobByRef). Otherwise they're
+      // kept as a backup and the saved job is shown, so they can't wipe it.
+      var unsynced = null, stale = false;
+      if (_isOfflinePending(linkRef)) {
+        var local = _loadJobLocalCache(linkRef), localBase = _storedJobBase(linkRef);
+        if (local && (serverAt === undefined || (localBase !== undefined && _sameTime(localBase, serverAt)) || _isOwnSave(linkRef, serverAt))) unsynced = local;
+        else if (local) { _keepConflictCopy(linkRef, local); stale = true; }
+        if (!unsynced) _clearOfflinePending(linkRef);
+      }
       _applyLoadedJobData(linkRef, unsynced || res.data[0].form_data);
+      _useJobBase(linkRef, serverAt);
       showDashboard();
       _applyJobLinkUiRestrictions();
       if (unsynced) setStatus('Showing your unsynced changes — save to send them', 'warn');
+      if (stale) {
+        setStatus('Loaded the latest saved version', 'warn');
+        alert('This device had changes that were never sent, but the job has been saved by someone else since.\n\n' +
+              'The latest saved version is shown. Your changes have been kept as a backup — add anything missing again.');
+      }
     })
-    .catch(function(){ _showJobLinkError(); });
+    .catch(function(){ _showJobLinkError(true); });
 }
 
-function _showJobLinkError() {
+function _showJobLinkError(noConnection) {
   document.body.innerHTML =
     '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;' +
     'background:#2d5218;color:white;font-family:\'Barlow Condensed\',sans-serif;text-align:center;padding:40px;">' +
-    '<div><div style="font-size:22px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px;">Link no longer active</div>' +
-    '<div style="font-size:14px;opacity:.8;font-family:\'Barlow\',sans-serif;">Contact Arborite Tree Services for a new link.</div></div></div>';
+    '<div><div style="font-size:22px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px;">' + (noConnection ? 'Could not open the job' : 'Link no longer active') + '</div>' +
+    '<div style="font-size:14px;opacity:.8;font-family:\'Barlow\',sans-serif;">' + (noConnection ? 'Check your connection, then reload this page.' : 'Contact Arborite Tree Services for a new link.') + '</div></div></div>';
 }
 
 function _applyJobLinkUiRestrictions() {

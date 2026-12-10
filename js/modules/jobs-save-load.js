@@ -392,18 +392,39 @@ function uploadSigsToStorage(formData) {
 }
 
 // Job-link mode (see job-share-link.js) has no team session, so it can't hit
-// job_forms directly under RLS — it goes through the job_share_link_save RPC
-// instead, which checks the link token itself. Same payload shape either way.
-function _jobFormsUpsert(payload) {
-  if (JOB_LINK_TOKEN) {
-    return fetch(SUPA_URL + '/rest/v1/rpc/job_share_link_save', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json', apikey: SUPA_KEY, Authorization: 'Bearer ' + _authToken()},
-      body: JSON.stringify({p_token: JOB_LINK_TOKEN, p_form_data: payload.form_data}),
-      credentials: 'omit', mode: 'cors'
-    });
+// job_forms directly under RLS — it goes through RPCs that check the link
+// token themselves.
+function _jobLinkRpc(fn, args) {
+  return fetch(SUPA_URL + '/rest/v1/rpc/' + fn, {
+    method: 'POST',
+    headers: {'Content-Type':'application/json', apikey: SUPA_KEY, Authorization: 'Bearer ' + _authToken()},
+    body: JSON.stringify(Object.assign({p_token: JOB_LINK_TOKEN}, args)),
+    credentials: 'omit', mode: 'cors'
+  }).then(function(r) {
+    if (!r.ok) return r.text().then(function(t){ throw new Error(r.status + ': ' + t); });
+    return r.text().then(function(t){ return t ? JSON.parse(t) : null; });
+  });
+}
+
+// A link save, with the same rule as the team's: only over the version this
+// screen started from. The server does the check (and has the last word on a
+// retry of a save that already landed). base undefined means the server didn't
+// say which version was opened, i.e. the 2026-12-10 SQL hasn't been run yet.
+function _jobLinkSaveChecked(payload, base, isRetry) {
+  if (base === undefined) {
+    return _jobLinkRpc('job_share_link_save', {p_form_data: payload.form_data}).then(function() { return {ok: true, at: undefined}; });
   }
-  return supaFetch('POST', TABLE + '?on_conflict=quote_ref', payload);
+  _rememberOwnSave(payload.quote_ref, payload.updated_at);
+  return _jobLinkRpc('job_share_link_save', {
+    p_form_data: payload.form_data, p_base: base, p_saved_at: payload.updated_at, p_checked: true
+  }).then(function(res) {
+    if (res && res.ok) return {ok: true, at: res.at};
+    if (!res || !res.conflict) throw new Error('Save not confirmed');
+    if (!res.deleted && !isRetry && _isOwnSave(payload.quote_ref, res.server_at)) {
+      return _jobLinkSaveChecked(payload, res.server_at, true);
+    }
+    return {conflict: true, isNew: false, deleted: !!res.deleted, serverAt: res.server_at};
+  });
 }
 
 // ── SAVE ONLY OVER THE VERSION THIS SCREEN STARTED FROM ──
@@ -469,12 +490,7 @@ function _isOwnSave(ref, at) {
 // changed elsewhere (nothing is written), and rejects on a network or server
 // error so the caller can fall back to saving offline.
 function _jobFormsSaveChecked(payload, base, isRetry) {
-  if (JOB_LINK_TOKEN) {
-    return _jobFormsUpsert(payload).then(function(r) {
-      if (!r.ok) return r.text().then(function(t){ throw new Error(r.status + ': ' + t); });
-      return {ok: true, at: payload.updated_at};
-    });
-  }
+  if (JOB_LINK_TOKEN) return _jobLinkSaveChecked(payload, base, isRetry);
   var ref = payload.quote_ref;
   _rememberOwnSave(ref, payload.updated_at);
   var req;
@@ -520,7 +536,7 @@ function _checkOwnSave(payload, base, isRetry) {
 // recovered, and onto this device.
 function _keepConflictCopy(ref, formData) {
   try { localStorage.setItem('arb_conflict_' + ref, JSON.stringify({keptAt: new Date().toISOString(), form_data: formData})); } catch(e) {}
-  if (JOB_LINK_TOKEN) return;
+  if (JOB_LINK_TOKEN) { _jobLinkRpc('job_share_link_keep_copy', {p_form_data: formData}).catch(function() {}); return; }
   supaFetch('POST', 'job_forms_audit_log', {operation: 'NOT SAVED', quote_ref: ref, form_data: formData}, 'return=minimal')
     .catch(function() {});
 }
@@ -548,7 +564,9 @@ function _handleSaveConflict(payload, res) {
           'Press OK to open the latest version, then add your changes again.\n' +
           'Press Cancel to stay on this screen (it will not save).';
   }
-  if (confirm(msg)) loadJobByRef(ref);
+  if (!confirm(msg)) return;
+  if (JOB_LINK_TOKEN) bootstrapJobLink(); // a link can only open its own job
+  else loadJobByRef(ref);
 }
 
 // ── SAME CHECK FOR THE OTHER FORMS (toolbox talks, method statements, audits) ──
